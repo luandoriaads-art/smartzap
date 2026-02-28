@@ -4,6 +4,9 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 export const dynamic = 'force-dynamic' // Prevent caching of verification requests
 export const runtime = 'nodejs'
 import { getSupabaseAdmin, supabase } from '@/lib/supabase'
+
+// CRM Integration: encaminha mensagens recebidas para o NossoCRM
+import { forwardInboundMessageToCRM, forwardStatusUpdateToCRM } from '@/lib/crm-forward'
 import { normalizePhoneNumber } from '@/lib/phone-formatter'
 import { upsertPhoneSuppression } from '@/lib/phone-suppressions'
 import { maybeAutoSuppressByFailure } from '@/lib/auto-suppression'
@@ -903,6 +906,16 @@ export async function POST(request: NextRequest) {
               console.warn('[Webhook] Failed to update inbox delivery status:', inboxError)
             }
 
+            // CRM Integration: encaminha status de entrega para NossoCRM (best-effort)
+            const statusErrors = (statusUpdate as any)?.errors
+            const firstStatusErr = Array.isArray(statusErrors) ? statusErrors[0] : null
+            forwardStatusUpdateToCRM({
+              messageId,
+              status: status as 'sent' | 'delivered' | 'read' | 'failed',
+              timestamp: eventTsIso || undefined,
+              errorMessage: firstStatusErr?.title || firstStatusErr?.message || undefined,
+            }).catch((err) => console.warn('[CRM Forward] Status error:', err))
+
             if (eventId) {
               if (result.reason === 'applied') {
                 await markEventAttempt({
@@ -950,6 +963,7 @@ export async function POST(request: NextRequest) {
           // =================================================================
           // T046-T047: Persist to Inbox and trigger AI if mode=bot
           // =================================================================
+          let inboxConversationId: string | undefined
           try {
             const inboxResult = await handleInboundMessage({
               messageId: message.id || '',
@@ -960,11 +974,26 @@ export async function POST(request: NextRequest) {
               mediaUrl: message.image?.url || message.video?.url || message.audio?.url || message.document?.url || null,
               phoneNumberId: phoneNumberId || undefined,
             })
+            inboxConversationId = inboxResult.conversationId
             console.log(`📥 Inbox: conversation=${inboxResult.conversationId}, message=${inboxResult.messageId}, ai=${inboxResult.triggeredAI}`)
           } catch (inboxError) {
             // Best-effort: don't fail webhook if inbox persist fails
             console.warn('[Webhook] Failed to persist to inbox:', inboxError)
           }
+
+          // =================================================================
+          // CRM Integration: encaminha mensagem para NossoCRM (best-effort)
+          // =================================================================
+          forwardInboundMessageToCRM({
+            messageId: message.id || '',
+            from,
+            type: messageType,
+            text: text || undefined,
+            mediaUrl: message.image?.url || message.video?.url || message.audio?.url || message.document?.url || null,
+            timestamp: message.timestamp,
+            conversationId: inboxConversationId,
+            phoneNumberId: phoneNumberId || undefined,
+          }).catch((err) => console.warn('[CRM Forward] Erro:', err))
 
           // =================================================================
           // Workflow Builder (MVP): resume pending conversation if any
